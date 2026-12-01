@@ -230,6 +230,10 @@ class MessengerEngine(
         cleanupExpiredInvites()
         val invite = invites.decode(encoded)
         val remoteId = invite.payload.card.userId
+        VeilLog.i(
+            VeilLog.ENGINE,
+            "invite decoded for ${VeilLog.onion(invite.payload.card.onionAddress)}"
+        )
         require(invites.pendingInvite() == null && invites.pairingLocal() == null) {
             "A pairing is already in progress"
         }
@@ -250,6 +254,7 @@ class MessengerEngine(
                 InviteManager.PairingLocalState(card, Encoding.base32(torPrivate), inboundKey)
             )
             sessions.initiate(invite.payload.card)
+            VeilLog.i(VeilLog.ENGINE, "session prepared for invite; connecting to invitee onion")
             transport.connect(invite.payload.card)
             val payload = PairingRequestPayload(
                 invite.payload.inviteId,
@@ -257,12 +262,21 @@ class MessengerEngine(
                 Encoding.base32(torPrivate),
                 card
             )
-            send(
+            val sent = send(
                 remoteId,
                 Envelope.TYPE_PAIRING_REQUEST,
                 Signing.payload(payload, PairingRequestPayload.serializer())
             )
+            if (sent) {
+                VeilLog.i(VeilLog.ENGINE, "pairing request sent; waiting for the peer to answer")
+            } else {
+                VeilLog.w(
+                    VeilLog.ENGINE,
+                    "pairing request could not be delivered now; it is retried while the invite is open"
+                )
+            }
         } catch (error: Exception) {
+            VeilLog.e(VeilLog.ENGINE, "could not start pairing", error)
             runCatching { clientAuth.revoke("out:$remoteId") }
             inboundKey?.let { runCatching { clientAuth.revoke(it) } }
             invites.clearPending()

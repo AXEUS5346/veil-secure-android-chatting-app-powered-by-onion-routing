@@ -1,5 +1,6 @@
 package app.veil.net
 
+import app.veil.log.VeilLog
 import app.veil.protocol.ContactCard
 import app.veil.protocol.Encoding
 import app.veil.protocol.Limits
@@ -59,12 +60,16 @@ class TorTransport(
         if (isConnected(card.userId) || !running.get()) return
         scope.launch {
             if (!limit.tryAcquire()) {
+                VeilLog.w(VeilLog.TRANSPORT, "connect refused: connection limit reached")
                 update(PeerTransport.PeerState(card.userId, false, true, "Connection limit reached"))
                 return@launch
             }
             var socket: Socket? = null
             try {
                 update(PeerTransport.PeerState(card.userId, false, true))
+                VeilLog.d(VeilLog.TRANSPORT) {
+                    "connecting to ${VeilLog.onion(card.onionAddress)} over port ${socksPortProvider()}"
+                }
                 socket = Socks5Socket.connect(socksPortProvider(), card.onionAddress, Limits.ONION_PORT)
                 configure(socket)
                 val connection = Connection(card.userId, socket)
@@ -74,10 +79,19 @@ class TorTransport(
                     return@launch
                 }
                 update(PeerTransport.PeerState(card.userId, true))
+                VeilLog.i(
+                    VeilLog.TRANSPORT,
+                    "connected to ${VeilLog.onion(card.onionAddress)}"
+                )
                 readLoop(connection)
             } catch (error: Exception) {
                 socket?.closeQuietly()
                 connections.remove(card.userId)?.close()
+                VeilLog.w(
+                    VeilLog.TRANSPORT,
+                    "connect to ${VeilLog.onion(card.onionAddress)} failed: ${error.safeMessage()}",
+                    error
+                )
                 update(PeerTransport.PeerState(card.userId, false, true, error.safeMessage()))
             } finally {
                 limit.release()
@@ -93,8 +107,14 @@ class TorTransport(
     override fun isConnected(userId: String): Boolean = connections[userId]?.closed?.get() != true
 
     override fun send(userId: String, kind: Int, ciphertext: ByteArray): Boolean {
-        val connection = connections[userId] ?: return false
-        if (connection.closed.get()) return false
+        val connection = connections[userId] ?: run {
+            VeilLog.w(VeilLog.TRANSPORT, "send without a connection; the peer is not connected")
+            return false
+        }
+        if (connection.closed.get()) {
+            VeilLog.w(VeilLog.TRANSPORT, "send on a closed connection")
+            return false
+        }
         return try {
             val frame = WireFrame.encode(kind, Encoding.decodeBase64Url(userId), ciphertext)
             synchronized(connection.output) {
@@ -102,7 +122,8 @@ class TorTransport(
                 connection.output.flush()
             }
             true
-        } catch (_: IOException) {
+        } catch (error: IOException) {
+            VeilLog.w(VeilLog.TRANSPORT, "write to the peer failed", error)
             connection.close()
             false
         }

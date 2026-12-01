@@ -62,6 +62,12 @@ Required checks:
 
 ### Diagnosing a Tor start on a device
 
+Records are appended to `files/log/veil.log` (512 KiB, one rolled file) as well as logcat:
+
+```bash
+adb shell run-as app.veil.debug cat files/log/veil.log
+```
+
 A debug build reads `files/torrc-override` instead of writing the generated torrc, so a
 configuration can be bisected without rebuilding:
 

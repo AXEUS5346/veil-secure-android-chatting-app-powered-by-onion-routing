@@ -15,6 +15,7 @@ import app.veil.data.SettingsStore
 import app.veil.data.SignalStore
 import app.veil.data.VeilDatabase
 import app.veil.engine.MessengerEngine
+import app.veil.log.VeilLog
 import app.veil.net.TorClientAuth
 import app.veil.net.TorController
 import app.veil.net.TorTransport
@@ -24,6 +25,13 @@ import java.io.File
 import java.net.ServerSocket
 
 class VeilApplication : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        // Before anything else runs, so the first failure of a launch is on disk.
+        VeilLog.installFileLog(File(filesDir, "log"))
+        VeilLog.i(VeilLog.SERVICE, "Veil ${BuildConfig.VERSION_NAME} started")
+    }
+
     val container: AppContainer by lazy { AppContainer(this) }
 }
 

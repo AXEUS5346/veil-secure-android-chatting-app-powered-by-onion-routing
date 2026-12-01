@@ -24,10 +24,14 @@ Logcat tags are `Veil/<category>`:
 - Tor's own messages are subscribed over the control port (`SETEVENTS NOTICE WARN ERR`) and
   relayed as `Veil/tor`. Notice-level lines are debug-only; warnings and errors always. Tor runs
   with `SafeLogging 1`, so its messages never contain onion addresses.
-- Nothing is written to a log file. Logging stays in logcat and dies with the process, so no
-  diagnostic copy of message metadata is left on disk. Tor's own file target is deliberately not
-  configured: on the bundled tor build a `Log notice file` line makes startup fail, and the control
-  port subscription already carries the same events.
+- Records are also appended to `files/log/veil.log`, capped at 512 KiB with one rolled file
+  (`veil.log.1`), so a failure the user notices minutes later is still readable after logcat has
+  rotated or the phone has rebooted. The file follows the same rules as logcat: no message bodies,
+  attachments, keys, invite tokens or full onion addresses. Read it with
+  `adb shell run-as app.veil.debug cat files/log/veil.log`, or clear it by deleting the app's data.
+- Tor's own file target is deliberately not configured: on the bundled tor build a
+  `Log notice file` line makes startup fail, and the control-port subscription already carries the
+  same events.
 - Tor start failures are reported once, with the most specific message the library broadcast. A
   later generic "Tor could not start!" never overwrites the detailed reason.
 
@@ -77,6 +81,36 @@ address:
 
 ```text
 W/Veil/tor: removed 2 unusable client authorization entries
+```
+
+## What a failed pairing looks like
+
+The pairing path logs one line per step, so a stuck invite can be followed end to end:
+
+```text
+D/Veil/ui: action needs Tor; engine reports 'off', waiting
+I/Veil/tor: Tor ready in 3661 ms after 1 attempt(s); socks port 9050, onion owmpng5n…
+I/Veil/engine: invite decoded for owmpng5n…
+I/Veil/engine: session prepared for invite; connecting to invitee onion
+I/Veil/transport: connecting to owmpng5n… over port 9050
+I/Veil/transport: connected to owmpng5n…
+I/Veil/engine: pairing request sent; waiting for the peer to answer
+```
+
+On the other device:
+
+```text
+I/Veil/engine: pairing request received for owmpng5n…; invite <id>
+I/Veil/engine: pairing request accepted; contact stored
+I/Veil/engine: pairing accept sent back to the new contact
+```
+
+And back on the first device, which then opens the conversation by itself:
+
+```text
+I/Veil/engine: pairing accept received from owmpng5n…
+I/Veil/engine: pairing complete; contact available
+I/Veil/ui: pairing complete; opening Ada
 ```
 
 ## Privacy rules

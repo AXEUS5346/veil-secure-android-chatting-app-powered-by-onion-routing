@@ -11,8 +11,6 @@ import app.veil.log.VeilLog
 import app.veil.protocol.InviteLink
 import app.veil.service.VeilService
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -94,9 +92,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         mutableIncomingInvite.value = null
     }
 
+    /** Contact this device is waiting to see after importing an invite, so its chat can be opened. */
+    private val awaitingContact = MutableStateFlow<String?>(null)
+
     init {
         viewModelScope.launch {
             identity.collect { if (it == null) mutableNavigation.value = NavigationState(listOf(Screen.Home), false) }
+        }
+        // Pairing finishes whenever the peer answers, which may be minutes later, so this waits for
+        // the contact instead of polling a fixed window after the import.
+        viewModelScope.launch {
+            contacts.collect { completePendingPairing() }
         }
     }
 
@@ -237,26 +243,28 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         engine.importInvite(payload)
         mutableIncomingInvite.value = null
         returnTo(Screen.Contacts)
-        preview?.let(::awaitConnection)
+        preview?.let {
+            awaitingContact.value = it.userId
+            mutableMessage.value = "Connecting to ${it.displayName}…"
+            VeilLog.i(VeilLog.UI, "waiting for pairing with ${it.displayName} to complete")
+            // The peer may answer before the import call returns, so check the current list too.
+            completePendingPairing()
+        }
     }
 
     /**
-     * Pairing completes without anyone accepting anything: the peer adds this device the moment the
-     * request reaches it and answers automatically, and [MessengerEngine] keeps retrying while they
-     * are offline. Open their conversation as soon as they appear instead of telling the user to
-     * wait for the other side.
+     * Opens the conversation of the contact this device is waiting for, or reports it in the
+     * snackbar when the user has already moved on to another screen.
      */
-    private fun awaitConnection(preview: app.veil.data.InvitePreview) {
-        viewModelScope.launch {
-            val contact = withTimeoutOrNull(CONNECT_WAIT_MS) {
-                contacts.first { list -> list.any { it.userId == preview.userId } }
-            }?.firstOrNull { it.userId == preview.userId }
-            if (contact == null) {
-                mutableMessage.value = "Connecting to ${preview.displayName}. This finishes on its " +
-                    "own as soon as they are online."
-                return@launch
-            }
+    private fun completePendingPairing() {
+        val waiting = awaitingContact.value ?: return
+        val contact = contacts.value.firstOrNull { it.userId == waiting } ?: return
+        awaitingContact.value = null
+        VeilLog.i(VeilLog.UI, "pairing complete; opening ${contact.displayName}")
+        if (mutableNavigation.value.current == Screen.Contacts) {
             openConversation("direct:${contact.userId}")
+        } else {
+            mutableMessage.value = "${contact.displayName} is now in your contacts."
         }
     }
 
@@ -352,8 +360,4 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private companion object {
-        /** How long an import waits for the peer to answer before it reports progress instead. */
-        const val CONNECT_WAIT_MS = 20_000L
-    }
 }
