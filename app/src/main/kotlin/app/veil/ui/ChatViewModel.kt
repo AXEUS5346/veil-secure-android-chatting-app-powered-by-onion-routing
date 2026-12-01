@@ -2,11 +2,14 @@ package app.veil.ui
 
 import android.app.Application
 import android.net.Uri
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.veil.VeilApplication
 import app.veil.data.Appearance
+import app.veil.log.VeilLog
 import app.veil.service.VeilService
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -86,6 +89,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun goBack() {
+        // Leaving the invite screen discards the link: invites are single use, so the next visit
+        // must mint a fresh one instead of handing out the link already shared.
+        if (mutableNavigation.value.current == Screen.Invite) mutableInvite.value = null
         mutableNavigation.update { current ->
             if (current.stack.size > 1) NavigationState(current.stack.dropLast(1), false) else current
         }
@@ -176,11 +182,37 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun createInvite() = action {
+        awaitTorConnection()
         mutableInvite.value = engine.createInvite()
         navigate(Screen.Invite)
     }
 
+    /**
+     * Waits for a usable Tor connection before an action that needs the onion service, starting the
+     * service when it is down. The engine's cached state can lag the daemon — Android may restart
+     * Veil in the background while the user shares a link — and failing instantly inside that window
+     * is what made the invite screen report "Tor is not connected" on a second visit.
+     */
+    private suspend fun awaitTorConnection(timeoutMs: Long = 30_000) {
+        if (status.value.tor == "on") return
+        VeilLog.i(VeilLog.UI, "action needs Tor; engine reports '${status.value.tor}', waiting")
+        startTor()
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val state = status.value
+            if (state.tor == "on") {
+                VeilLog.i(VeilLog.UI, "Tor is connected, continuing")
+                return
+            }
+            if (!state.running && state.lastError != null) break
+            delay(200)
+        }
+        VeilLog.w(VeilLog.UI, "Tor did not connect in time; engine reports '${status.value.tor}'")
+        throw IllegalStateException("Tor is not connected. Open Home and reconnect, then try again.")
+    }
+
     fun importInvite(encoded: String) = action {
+        awaitTorConnection()
         engine.importInvite(encoded)
         mutableIncomingInvite.value = null
         mutableMessage.value = "Pairing request sent. Verify the safety number when accepted."
@@ -258,16 +290,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun action(block: suspend () -> Unit) {
-        if (mutableBusy.value) {
-            android.util.Log.w("VeilAction", "action dropped: busy flag still set")
+        // Claim the flag before launching: setting it inside the coroutine let two taps start two
+        // actions, because neither had flipped the flag when the second one was handled.
+        if (!mutableBusy.compareAndSet(expect = false, update = true)) {
+            VeilLog.w(VeilLog.UI, "action dropped: another is still running")
             return
         }
         viewModelScope.launch {
-            mutableBusy.value = true
             try {
                 block()
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
             } catch (error: Exception) {
-                android.util.Log.e("VeilAction", "action failed", error)
+                VeilLog.e(VeilLog.UI, "action failed", error)
                 mutableMessage.value = error.message ?: "Action failed"
             } finally {
                 mutableBusy.value = false

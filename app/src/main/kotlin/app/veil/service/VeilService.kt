@@ -65,6 +65,7 @@ class VeilService : Service() {
                             // would flash "offline" before Tor has had a chance to connect.
                             if (tor.status == "off" && tor.progress == 0 && tor.summary == null) return@collect
                             container.engine.setTorProgress(tor.progress, tor.summary)
+                            syncTorState(tor)
                             val (title, text) = statusText(tor)
                             updateNotification(title, text)
                         }
@@ -113,6 +114,26 @@ class VeilService : Service() {
         wakeLock?.let { if (it.isHeld) it.release() }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    /**
+     * Keeps the engine's view of Tor aligned with the daemon. The two used to be written only at
+     * start-up, so a restart or a reload could leave the engine on "off" or "starting" while Tor was
+     * serving the onion service; invite and pairing actions then failed asking for a connection that
+     * already existed.
+     */
+    private fun syncTorState(tor: TorController.TorState) {
+        val current = container.engine.state.value.tor
+        when {
+            tor.status == "on" && current != "on" -> {
+                VeilLog.w(VeilLog.SERVICE, "engine had tor=$current while Tor is connected; resyncing")
+                container.engine.setTorState("on", tor.onionAddress)
+            }
+            tor.status == "off" && current == "on" -> {
+                VeilLog.w(VeilLog.SERVICE, "engine had tor=on while Tor stopped; resyncing")
+                container.engine.setTorState("off", null)
+            }
+        }
     }
 
     private fun statusText(tor: TorController.TorState): Pair<String, String> = when {

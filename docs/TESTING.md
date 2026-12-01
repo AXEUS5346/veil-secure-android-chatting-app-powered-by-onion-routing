@@ -10,7 +10,7 @@ Run:
 ./gradlew :app:testDebugUnitTest
 ```
 
-Current suite: 31 tests.
+Current suite: 33 tests.
 
 | Test | Coverage |
 | --- | --- |
@@ -19,7 +19,7 @@ Current suite: 31 tests.
 | `WireFrameTest` | Frame round trip, truncation, invalid magic, oversized frames |
 | `ModelsTest` | Envelope validation, scope validation, emoji sequence validation |
 | `GroupAssociatedDataTest` | Group, epoch, sender, and recipient binding |
-| `InviteLinkTest` | `veil://` link round trip, base64url alphabet, unicode names, malformed-input rejection, case rules, duplicate parameters, realistic invite sizing |
+| `InviteLinkTest` | Deflated `veil://invite?d=` round trip, legacy `?data=` decoding, truncated-stream rejection, base64url alphabet, unicode names, malformed-input rejection, case rules, duplicate parameters, realistic invite sizing |
 | `MotionTest` | Emphasized path anchors, monotonicity, bounds, and Android framework quadratic interpolators |
 | `TorBootstrapPhaseTest` | Tor `status/bootstrap-phase` parsing, completion detection, malformed payloads, progress clamping |
 
@@ -59,6 +59,19 @@ Required checks:
 - Debug and release builds complete.
 - Release R8 minification succeeds.
 - Required native libraries exist for each shipped ABI.
+
+### Diagnosing a Tor start on a device
+
+A debug build reads `files/torrc-override` instead of writing the generated torrc, so a
+configuration can be bisected without rebuilding:
+
+```bash
+adb shell run-as app.veil.debug cp /data/local/tmp/candidate.torrc files/torrc-override
+adb shell am force-stop app.veil.debug && adb shell am start -n app.veil.debug/app.veil.MainActivity
+adb logcat -s 'Veil-tor'
+```
+
+Delete the file to return to the generated configuration. Release builds ignore it entirely.
 
 ## Current verification record
 

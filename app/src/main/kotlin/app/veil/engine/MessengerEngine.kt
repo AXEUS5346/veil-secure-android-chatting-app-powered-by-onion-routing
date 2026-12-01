@@ -167,8 +167,25 @@ class MessengerEngine(
             torSummary = if (tor == "on") "Connected" else status.value.torSummary
         )
         if (tor == "on" && status.value.running) {
-            identity.setOnionAddress(requireNotNull(onionAddress))
-            contacts.contacts.value.forEach { transport.connect(it.card()) }
+            val address = onionAddress
+            if (address == null) {
+                VeilLog.e(VeilLog.ENGINE, "Tor reported connected without an onion address")
+                return
+            }
+            // Neither the identity write nor a single contact reconnect may take the engine down:
+            // the caller is usually the service, whose failure path stops Tor altogether.
+            runCatching { identity.setOnionAddress(address) }
+                .onFailure { VeilLog.e(VeilLog.ENGINE, "could not store the onion address", it) }
+            contacts.contacts.value.forEach { contact ->
+                runCatching { transport.connect(contact.card()) }
+                    .onFailure {
+                        VeilLog.w(
+                            VeilLog.ENGINE,
+                            "could not connect to ${VeilLog.onion(contact.onionAddress)}",
+                            it
+                        )
+                    }
+            }
             scope.launch { resumePairing() }
         }
     }
@@ -186,23 +203,29 @@ class MessengerEngine(
     }
 
     suspend fun createInvite(): String = withContext(Dispatchers.IO) {
+        if (status.value.tor != "on") {
+            VeilLog.w(
+                VeilLog.ENGINE,
+                "invite refused: engine reports tor=${status.value.tor}, running=${status.value.running}, " +
+                    "progress=${status.value.torProgress}"
+            )
+        }
         require(status.value.tor == "on") { "Tor is not connected" }
         cleanupExpiredInvites()
         val invite = invites.create()
-        try {
-            clientAuth.install(
-                invite.payload.card.onionAddress,
-                Encoding.decodeBase32(invite.payload.torClientAuthPrivate),
-                "in:invite:${invite.payload.inviteId}"
-            )
-        } catch (error: Exception) {
-            invites.deleteInvite(invite.payload.inviteId)
-            throw error
-        }
+        // No client-authorization file is written for our own onion service: the invitee installs
+        // the key it needs, while a second entry for one address in our own ClientOnionAuthDir makes
+        // tor refuse to start the next time Veil launches.
         invites.encode(invite)
     }
 
     suspend fun importInvite(encoded: String) = withContext(Dispatchers.IO) {
+        if (status.value.tor != "on") {
+            VeilLog.w(
+                VeilLog.ENGINE,
+                "import refused: engine reports tor=${status.value.tor}, running=${status.value.running}"
+            )
+        }
         require(status.value.tor == "on") { "Tor is not connected" }
         cleanupExpiredInvites()
         val invite = invites.decode(encoded)

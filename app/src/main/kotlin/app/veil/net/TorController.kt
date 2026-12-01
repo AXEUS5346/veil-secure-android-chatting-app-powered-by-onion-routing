@@ -11,6 +11,7 @@ import android.net.NetworkCapabilities
 import android.os.IBinder
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import app.veil.BuildConfig
 import app.veil.log.VeilLog
 import app.veil.protocol.Limits
 import kotlinx.coroutines.Dispatchers
@@ -64,7 +65,8 @@ class TorController(
                 TorService.ACTION_ERROR -> {
                     val detail = intent.getStringExtra(Intent.EXTRA_TEXT) ?: "Tor reported an error"
                     VeilLog.e(VeilLog.TOR, "error broadcast: $detail")
-                    failure = detail
+                    val described = describeFailure(detail)
+                    failure = if (described == GENERIC_FAILURE) failure ?: described else described
                 }
             }
         }
@@ -116,39 +118,75 @@ class TorController(
         // one holds its own retry schedule and can stay stuck long after connectivity returns.
         awaitNetwork()
 
+        var lastError: Exception? = null
+        for (attempt in 1..START_ATTEMPTS) {
+            try {
+                val result = withTimeout(ATTEMPT_TIMEOUT_MS) { awaitReady(startedAt) }
+                state.value = result
+                VeilLog.i(
+                    VeilLog.TOR,
+                    "Tor ready in ${elapsed(startedAt)} ms after $attempt attempt(s); " +
+                        "socks port ${result.socksPort}, onion ${VeilLog.onion(result.onionAddress)}"
+                )
+                return@withContext result
+            } catch (timeout: TimeoutCancellationException) {
+                lastError = IllegalStateException(
+                    "Tor did not finish bootstrapping within ${ATTEMPT_TIMEOUT_MS / 1000} s",
+                    timeout
+                )
+            } catch (error: Exception) {
+                lastError = error
+            }
+            VeilLog.w(
+                VeilLog.TOR,
+                "start attempt $attempt/$START_ATTEMPTS failed: ${lastError.message}"
+            )
+            if (attempt < START_ATTEMPTS) {
+                resetAfterFailure()
+                delay(RETRY_BACKOFF_MS[attempt - 1])
+            }
+        }
+        throw IllegalStateException(lastError?.message ?: "Tor failed to start", lastError)
+    }
+
+    /** One start attempt: bind TorService, then wait for a ready onion service. */
+    private suspend fun awaitReady(startedAt: Long): TorState {
+        bind()
+        val control = awaitControlConnection(startedAt)
+        awaitBootstrap(control, startedAt)
+        val socksPort = awaitSocksPort()
+        val onion = awaitOnionAddress(startedAt)
+        return TorState("on", socksPort, onion, 100, "Connected")
+    }
+
+    private fun bind() {
+        if (bound) return
         bound = context.bindService(
             Intent(context, TorService::class.java), connection, Context.BIND_AUTO_CREATE
         )
         check(bound) { "Could not bind Tor service" }
         VeilLog.i(VeilLog.TOR, "bound Tor service")
+    }
 
-        val result = try {
-            withTimeout(TOTAL_TIMEOUT_MS) {
-                val control = awaitControlConnection(startedAt)
-                awaitBootstrap(control, startedAt)
-                val socksPort = awaitSocksPort()
-                val onion = awaitOnionAddress(startedAt)
-                TorState(
-                    status = "on",
-                    socksPort = socksPort,
-                    onionAddress = onion,
-                    progress = 100,
-                    summary = "Connected"
-                )
+    /**
+     * Undoes a failed attempt before retrying. Tor leaves a control socket and a data-directory
+     * lock behind when it dies during startup, and either one makes the following attempt fail the
+     * same way; TorService also has to be unbound, or it keeps the dead instance around.
+     */
+    private fun resetAfterFailure() {
+        runCatching { context.unbindService(connection) }
+        bound = false
+        service = null
+        runCatching { context.stopService(Intent(context, TorService::class.java)) }
+        val dataDirectory = File(context.dataDir, "app_TorService/data")
+        listOf("ControlSocket", "lock").forEach { name ->
+            val stale = File(dataDirectory, name)
+            if (stale.exists() && !stale.delete()) {
+                VeilLog.w(VeilLog.TOR, "could not clear the stale $name")
             }
-        } catch (timeout: TimeoutCancellationException) {
-            throw IllegalStateException(
-                "Tor did not finish bootstrapping within ${TOTAL_TIMEOUT_MS / 1000} s",
-                timeout
-            )
         }
-        state.value = result
-        VeilLog.i(
-            VeilLog.TOR,
-            "Tor ready in ${elapsed(startedAt)} ms; socks port ${result.socksPort}, " +
-                "onion ${VeilLog.onion(result.onionAddress)}"
-        )
-        result
+        failure = null
+        circuitEstablished = false
     }
 
     fun stop() {
@@ -333,33 +371,89 @@ class TorController(
             directory.setWritable(true, true)
             directory.setExecutable(true, true)
         }
+        pruneClientAuth()
     }
 
     private fun writeConfiguration() {
         val torrc = TorService.getTorrc(context)
         check(torrc.parentFile?.mkdirs() != false || torrc.parentFile?.isDirectory == true)
-        torrc.writeText(
-            """
+        val generated = """
             HiddenServiceDir "${hiddenServiceDirectory.absolutePath}"
             HiddenServicePort ${Limits.ONION_PORT} 127.0.0.1:$localPort
-            HiddenServiceVersion 3
             ClientOnionAuthDir "${clientAuthDirectory.absolutePath}"
             SafeSocks 1
             SocksPolicy accept 127.0.0.1:*
             ClientRejectInternalAddresses 1
             SafeLogging 1
             HiddenServiceDirGroupReadable 0
-            HiddenServiceAllowUnknownPorts 0
             Sandbox 0
-            HTTPTunnelPort 0
             Log notice stdout
             """.trimIndent() + "\n"
-        )
+        // Debug-only escape hatch: a torrc at files/torrc-override replaces the generated one, so a
+        // configuration can be bisected on the device without rebuilding the app.
+        val override = File(context.filesDir, "torrc-override")
+        val content = if (BuildConfig.DEBUG && override.isFile) {
+            VeilLog.w(VeilLog.TOR, "using files/torrc-override instead of the generated torrc")
+            override.readText()
+        } else {
+            generated
+        }
+        torrc.writeText(content)
         torrc.setReadable(false, false)
         torrc.setWritable(false, false)
         torrc.setReadable(true, true)
         torrc.setWritable(true, true)
         VeilLog.d(VeilLog.TOR) { "wrote torrc with local port $localPort" }
+    }
+
+    /**
+     * Tor refuses to start when ClientOnionAuthDir holds two entries for one address, and an entry
+     * for the onion service we host ourselves can never be used. The invite flow used to create
+     * both, which is what made Veil look connected and then refuse to start; clean the directory
+     * before every start instead of trusting what earlier runs left behind.
+     */
+    private fun pruneClientAuth() {
+        val files = clientAuthDirectory.listFiles()?.toList().orEmpty()
+        if (files.isEmpty()) return
+        val own = runCatching { File(hiddenServiceDirectory, "hostname").readText().trim() }
+            .getOrNull()
+            ?.takeIf { it.isNotEmpty() }
+        val kept = HashSet<String>()
+        var removed = 0
+        files.sortedByDescending { it.lastModified() }.forEach { file ->
+            val address = runCatching { file.readLines().firstOrNull()?.substringBefore(':')?.trim() }
+                .getOrNull()
+            val usable = address != null &&
+                address.length == 62 &&
+                address.endsWith(".onion") &&
+                address != own &&
+                kept.add(address)
+            if (usable) {
+                file.setReadable(false, false)
+                file.setWritable(false, false)
+                file.setReadable(true, true)
+                file.setWritable(true, true)
+            } else if (file.delete()) {
+                removed++
+            } else {
+                VeilLog.w(VeilLog.TOR, "could not remove a stale client authorization entry")
+            }
+        }
+        if (removed > 0) {
+            VeilLog.w(VeilLog.TOR, "removed $removed unusable client authorization entries")
+        }
+    }
+
+    /**
+     * The library reports failures as short broadcast strings; some are generic ("Tor could not
+     * start!") while others name the real problem. Turn them into something a person can act on.
+     */
+    private fun describeFailure(detail: String): String = when {
+        detail.startsWith("Bad command flags") -> "Tor rejected its startup configuration"
+        detail.startsWith("cannot read") -> "Tor could not create its control socket"
+        detail.contains("Could not bind", ignoreCase = true) ->
+            "Tor could not open its control port; a previous instance may still be running"
+        else -> detail.take(180)
     }
 
     private val hiddenServiceDirectory get() = File(context.filesDir, "onion_service")
@@ -378,8 +472,15 @@ class TorController(
         const val POLL_INTERVAL_MS = 200L
         const val NETWORK_WAIT_MS = 20_000L
 
-        /** Full bootstrap plus onion-service hostname. Progress is reported while this runs. */
-        const val TOTAL_TIMEOUT_MS = 240_000L
+        /** Full bootstrap plus onion-service hostname, per attempt. Progress is reported while it runs. */
+        const val ATTEMPT_TIMEOUT_MS = 120_000L
+
+        /** A failed start is retried after clearing the state it left behind. */
+        const val START_ATTEMPTS = 3
+
+        /** Broadcast the library sends before the real reason; never overwrites a useful message. */
+        const val GENERIC_FAILURE = "Tor could not start!"
+        val RETRY_BACKOFF_MS = longArrayOf(1_500L, 4_000L)
         const val SLOW_BOOTSTRAP_MS = 30_000L
         const val FALLBACK_READY_MS = 15_000L
     }

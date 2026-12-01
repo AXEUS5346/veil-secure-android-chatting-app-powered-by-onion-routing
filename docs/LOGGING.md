@@ -14,6 +14,7 @@ Logcat tags are `Veil/<category>`:
 | `engine` | `VeilLog.ENGINE` | Engine start/stop, Tor state transitions, reported errors |
 | `notifications` | `VeilLog.NOTIFICATIONS` | Message notification posting, suppression, cancellation |
 | `transport` | `VeilLog.TRANSPORT` | Reserved for peer transport diagnostics |
+| `ui` | `VeilLog.UI` | User actions that need Tor, dropped or failed actions, waits for the connection |
 
 ## Levels
 
@@ -24,7 +25,11 @@ Logcat tags are `Veil/<category>`:
   relayed as `Veil/tor`. Notice-level lines are debug-only; warnings and errors always. Tor runs
   with `SafeLogging 1`, so its messages never contain onion addresses.
 - Nothing is written to a log file. Logging stays in logcat and dies with the process, so no
-  diagnostic copy of message metadata is left on disk.
+  diagnostic copy of message metadata is left on disk. Tor's own file target is deliberately not
+  configured: on the bundled tor build a `Log notice file` line makes startup fail, and the control
+  port subscription already carries the same events.
+- Tor start failures are reported once, with the most specific message the library broadcast. A
+  later generic "Tor could not start!" never overwrites the detailed reason.
 
 ## Capturing
 
@@ -52,9 +57,26 @@ I/Veil/tor: bootstrap 14% (handshake) Handshaking with a relay at 2618 ms
 I/Veil/tor: bootstrap 95% (circuit_create) Establishing a Tor circuit at 4290 ms
 I/Veil/tor: bootstrap 100% (done) Done at 5835 ms
 I/Veil/tor: onion service published at 5844 ms (abcdefgh…)
-I/Veil/tor: Tor ready in 5846 ms; socks port 9050, onion abcdefgh…
+I/Veil/tor: Tor ready in 5846 ms after 1 attempt(s); socks port 9050, onion abcdefgh…
 I/Veil/engine: engine started; connecting to 0 known contacts
 I/Veil/service: Tor and the messaging engine are running
+```
+
+A failed attempt is retried after clearing the state it leaves behind, so the log of a start that
+needs more than one try looks like this:
+
+```text
+W/Veil/tor: start attempt 1/3 failed: Tor rejected its startup configuration
+W/Veil/tor: start attempt 2/3 failed: Tor could not create its control socket
+I/Veil/tor: bound Tor service
+I/Veil/tor: Tor ready in 4210 ms after 3 attempt(s); socks port 9050, onion abcdefgh…
+```
+
+Unusable client-authorization files are dropped before each start and logged as a count, never by
+address:
+
+```text
+W/Veil/tor: removed 2 unusable client authorization entries
 ```
 
 ## Privacy rules
