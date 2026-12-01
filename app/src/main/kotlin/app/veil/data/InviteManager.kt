@@ -87,7 +87,24 @@ class InviteManager(
             db.replace("meta", null, ContentValues().apply {
                 put("key", KEY_PENDING_INVITE); put("value", encoded.toByteArray(Charsets.UTF_8))
             })
+            // Remembering when the attempt started is what lets a pairing that never completed be
+            // abandoned instead of blocking every later invite.
+            db.replace("meta", null, ContentValues().apply {
+                put("key", KEY_PAIRING_STARTED)
+                put("value", System.currentTimeMillis().toString().toByteArray(Charsets.UTF_8))
+            })
         }
+    }
+
+    /** When the current pairing attempt started, or null when nothing is pending. */
+    fun pairingStartedAt(): Long? = database.read { db ->
+        db.rawQuery("SELECT value FROM meta WHERE key=?", arrayOf(KEY_PAIRING_STARTED)).use {
+            if (!it.moveToFirst()) null else String(it.getBlob(0), Charsets.UTF_8).toLongOrNull()
+        }
+    }
+
+    fun clearPairingStartedAt() {
+        database.write { it.delete("meta", "key=?", arrayOf(KEY_PAIRING_STARTED)) }
     }
 
     fun pendingInvite(): SignedInvite? = database.read { db ->
@@ -107,7 +124,10 @@ class InviteManager(
     }
 
     fun clearPending() {
-        database.write { it.delete("meta", "key=?", arrayOf(KEY_PENDING_INVITE)) }
+        database.write {
+            it.delete("meta", "key=?", arrayOf(KEY_PENDING_INVITE))
+            it.delete("meta", "key=?", arrayOf(KEY_PAIRING_STARTED))
+        }
     }
 
     fun createLocalCard(): ContactCard {
@@ -319,6 +339,7 @@ class InviteManager(
         private const val SignedInvitePayloadType = "contact_invite"
         private const val KEY_PENDING_INVITE = "pending_invite_v1"
         private const val KEY_PAIRING_LOCAL = "pairing_local_v1"
+        private const val KEY_PAIRING_STARTED = "pairing_started_v1"
         private const val KEY_RESPONSE_CARD = "pairing_response_card_v1"
     }
 }

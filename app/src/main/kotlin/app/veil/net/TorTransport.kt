@@ -33,6 +33,9 @@ class TorTransport(
     private val running = AtomicBoolean(false)
     private var server: ServerSocket? = null
 
+    /** Tor's torrc forwards the onion service to 127.0.0.1, never to the IPv6 loopback. */
+    private val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+
     override var listener: (suspend (String, WireFrame.Decoded) -> Unit)? = null
 
     override fun start() {
@@ -40,7 +43,8 @@ class TorTransport(
         if (!scope.isActive) scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val socket = ServerSocket()
         socket.reuseAddress = true
-        socket.bind(InetAddress.getLoopbackAddress().let { java.net.InetSocketAddress(it, localPort) })
+        // The onion service forwards to 127.0.0.1, so the listener must be there and not on ::1.
+        socket.bind(java.net.InetSocketAddress(loopback, localPort))
         server = socket
         scope.launch { acceptLoop(socket) }
     }
@@ -104,7 +108,10 @@ class TorTransport(
         update(PeerTransport.PeerState(userId, false, false))
     }
 
-    override fun isConnected(userId: String): Boolean = connections[userId]?.closed?.get() != true
+    override fun isConnected(userId: String): Boolean {
+        val connection = connections[userId] ?: return false
+        return !connection.closed.get()
+    }
 
     override fun send(userId: String, kind: Int, ciphertext: ByteArray): Boolean {
         val connection = connections[userId] ?: run {

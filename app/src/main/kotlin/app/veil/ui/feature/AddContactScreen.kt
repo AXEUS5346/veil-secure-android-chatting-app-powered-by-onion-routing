@@ -34,6 +34,7 @@ import com.journeyapps.barcodescanner.ScanOptions
 fun AddContactScreen(viewModel: ChatViewModel) {
     var pasted by remember { mutableStateOf("") }
     val busy by viewModel.busy.collectAsStateWithLifecycle()
+    val pairingPending by viewModel.pairingPending.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
         result.contents?.takeIf { it.isNotBlank() }?.let(viewModel::importInvite)
@@ -87,6 +88,18 @@ fun AddContactScreen(viewModel: ChatViewModel) {
                 maxLines = 3,
                 modifier = Modifier.fillMaxWidth()
             )
+
+            if (pairingPending) {
+                Text(
+                    "A pairing attempt is still open. If it never finished, cancel it and use a " +
+                        "fresh link — an invite works only once.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+                TextButton(onClick = viewModel::cancelPairing, enabled = !busy) {
+                    Text("Cancel pending pairing")
+                }
+            }
 
             if (preview != null) {
                 Text(

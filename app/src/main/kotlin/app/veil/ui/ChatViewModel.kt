@@ -92,6 +92,23 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         mutableIncomingInvite.value = null
     }
 
+    /** True while a pairing attempt is open; drives the Cancel affordance on the import screens. */
+    private val mutablePairingPending = MutableStateFlow(false)
+    val pairingPending: StateFlow<Boolean> = mutablePairingPending.asStateFlow()
+
+    private fun refreshPairingState() {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            mutablePairingPending.value =
+                runCatching { engine.pairingInProgress() }.getOrDefault(false)
+        }
+    }
+
+    fun cancelPairing() = action {
+        engine.cancelPairing()
+        mutablePairingPending.value = false
+        mutableMessage.value = "Pairing cancelled. Ask for a fresh invite link."
+    }
+
     /** Contact this device is waiting to see after importing an invite, so its chat can be opened. */
     private val awaitingContact = MutableStateFlow<String?>(null)
 
@@ -104,10 +121,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             contacts.collect { completePendingPairing() }
         }
+        refreshPairingState()
     }
 
     fun navigate(screen: Screen) {
         if (screen is Screen.Chat) ensureDirectConversation(screen.conversationId)
+        if (screen is Screen.AddContact) refreshPairingState()
         mutableNavigation.update { current ->
             if (current.current == screen) current else NavigationState(current.stack + screen, true)
         }
@@ -250,6 +269,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             // The peer may answer before the import call returns, so check the current list too.
             completePendingPairing()
         }
+        refreshPairingState()
     }
 
     /**

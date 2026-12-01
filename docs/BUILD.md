@@ -192,15 +192,18 @@ Do not commit keystores, passwords, `local.properties`, or signed release artifa
 
 ## Versioning
 
-Current defaults:
+Current values:
 
 ```text
 applicationId = app.veil
-versionCode = 1
-versionName = 0.1.0
+versionCode = 5
+versionName = 0.2.3
 ```
 
-Increment `versionCode` for every distributed build. Increment `versionName` according to the release policy. Protocol changes must also update `Limits.PROTOCOL_VERSION` and the relevant signed models; old peers will reject incompatible envelopes.
+`versionCode` increases by one for every build that leaves the machine — install, share or release —
+and is never reused. `versionName` is `major.minor.patch`: patch for fixes and copy, minor for
+user-visible behaviour, major for protocol or storage breaks. Confirm the phone reports the new name
+(`adb shell dumpsys package app.veil.debug | grep versionName`) before calling a build done. Protocol changes must also update `Limits.PROTOCOL_VERSION` and the relevant signed models; old peers will reject incompatible envelopes.
 
 ## Troubleshooting
 

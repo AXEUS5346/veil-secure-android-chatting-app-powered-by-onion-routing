@@ -234,8 +234,23 @@ class MessengerEngine(
             VeilLog.ENGINE,
             "invite decoded for ${VeilLog.onion(invite.payload.card.onionAddress)}"
         )
-        require(invites.pendingInvite() == null && invites.pairingLocal() == null) {
-            "A pairing is already in progress"
+        // A pairing that never completed used to block every later invite forever. Abandon it when
+        // it is old, or when the user is importing a different person's invite, instead of refusing.
+        val pending = invites.pendingInvite()
+        if (pending != null || invites.pairingLocal() != null) {
+            val differentPerson = pending != null && pending.payload.card.userId != remoteId
+            if (differentPerson || pairingIsStale()) {
+                VeilLog.w(
+                    VeilLog.ENGINE,
+                    if (differentPerson) "abandoning a pairing for a different contact"
+                    else "abandoning a pairing that never completed"
+                )
+                cancelPairing()
+            } else {
+                throw IllegalStateException(
+                    "A pairing with this contact is already in progress. Cancel it and try again."
+                )
+            }
         }
         require(contacts.get(remoteId) == null) { "This contact is already paired" }
         invites.savePending(encoded)
@@ -565,11 +580,45 @@ class MessengerEngine(
         }
     }
 
+    /** True when a pairing attempt has been open longer than it can plausibly need. */
+    private fun pairingIsStale(): Boolean {
+        val started = invites.pairingStartedAt() ?: return true
+        return System.currentTimeMillis() - started > PAIRING_STALE_MS
+    }
+
+    suspend fun pairingInProgress(): Boolean = withContext(Dispatchers.IO) {
+        invites.pendingInvite() != null || invites.pairingLocal() != null
+    }
+
+    /**
+     * Drops a pairing attempt and everything it installed. Safe to call when nothing is pending; the
+     * invite used for the attempt stays consumed, so a new link is needed after cancelling.
+     */
+    suspend fun cancelPairing() = withContext(Dispatchers.IO) {
+        val pending = invites.pendingInvite()
+        val local = invites.pairingLocal()
+        val remoteId = pending?.payload?.card?.userId
+        runCatching { invites.clearPending() }
+        runCatching { invites.clearPairingLocal() }
+        runCatching { invites.clearPairingStartedAt() }
+        remoteId?.let { id ->
+            runCatching { clientAuth.revoke("out:$id") }
+            local?.let { runCatching { clientAuth.revoke(it.inboundAuthKey) } }
+            runCatching { store.deleteUnknownState(id) }
+        }
+        VeilLog.i(VeilLog.ENGINE, "pairing attempt cancelled")
+    }
+
     private suspend fun resumePairing() {
         val pending = invites.pendingInvite() ?: return
         val local = invites.pairingLocal() ?: return
         if (contacts.get(pending.payload.card.userId) != null) {
             invites.clearPending(); invites.clearPairingLocal(); return
+        }
+        if (pairingIsStale()) {
+            VeilLog.w(VeilLog.ENGINE, "pairing attempt expired after retrying for minutes")
+            cancelPairing()
+            return
         }
         runCatching {
             if (!sessions.hasSession(pending.payload.card.userId)) sessions.initiate(pending.payload.card)
@@ -580,6 +629,8 @@ class MessengerEngine(
             )
             send(pending.payload.card.userId, Envelope.TYPE_PAIRING_REQUEST,
                 Signing.payload(payload, PairingRequestPayload.serializer()))
+        }.onFailure {
+            VeilLog.w(VeilLog.ENGINE, "pairing retry could not reach the peer yet", it)
         }
     }
 
@@ -600,4 +651,9 @@ class MessengerEngine(
 
     private val groupHandler: GroupHandler
         get() = featureRegistry.handler(Envelope.TYPE_GROUP_INVITE) as GroupHandler
+
+    private companion object {
+        /** How long a pairing attempt stays open before it is abandoned. */
+        const val PAIRING_STALE_MS = 3 * 60_000L
+    }
 }
