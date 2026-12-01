@@ -273,6 +273,7 @@ class InviteManager(
             val invite = CanonicalJson.json.decodeFromString(SignedInvite.serializer(), encoded)
             InvitePreview(
                 displayName = invite.payload.card.displayName,
+                userId = invite.payload.card.userId,
                 onionAddress = invite.payload.card.onionAddress,
                 expiresAt = invite.payload.expiresAt,
                 expired = invite.payload.expiresAt <= System.currentTimeMillis()

@@ -148,6 +148,7 @@ data class ReactionRecord(
 /** Unvalidated summary of an incoming invite, for the confirmation prompt only. */
 data class InvitePreview(
     val displayName: String,
+    val userId: String,
     val onionAddress: String,
     val expiresAt: Long,
     val expired: Boolean

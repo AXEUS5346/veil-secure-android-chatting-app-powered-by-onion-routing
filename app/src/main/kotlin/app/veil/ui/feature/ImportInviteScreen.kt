@@ -103,17 +103,19 @@ fun ImportInviteScreen(viewModel: ChatViewModel) {
             }
 
             Text(
-                "Importing grants this device Tor access to the sender and stores their keys. After " +
-                    "importing, compare the 60-digit safety number over a second channel and verify it " +
-                    "before sending anything.",
+                "Connecting grants this device Tor access to the sender and stores their keys. It " +
+                    "happens on its own: nothing is waiting for the other side to approve. Compare " +
+                    "the 60-digit safety number afterwards before sending anything sensitive.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
             if (!torReady) {
+                // Connect starts Tor when it is down, so this is progress, not a blocker.
                 Text(
-                    "Connect to Tor first — open Settings → Connection. Pairing needs a live connection.",
-                    color = MaterialTheme.colorScheme.error
+                    "Tor is not connected yet. Connecting starts it and waits for the onion service.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
@@ -127,9 +129,9 @@ fun ImportInviteScreen(viewModel: ChatViewModel) {
         ) {
             Button(
                 onClick = { encoded?.let(viewModel::importInvite) },
-                enabled = torReady && !busy && preview != null && !preview.expired,
+                enabled = !busy && preview != null && !preview.expired,
                 modifier = Modifier.fillMaxWidth()
-            ) { Text("Import invite") }
+            ) { Text("Connect") }
             TextButton(onClick = {
                 viewModel.consumeIncomingInvite()
                 viewModel.goBack()

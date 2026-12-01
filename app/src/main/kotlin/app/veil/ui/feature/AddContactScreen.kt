@@ -126,7 +126,7 @@ fun AddContactScreen(viewModel: ChatViewModel) {
                 onClick = { viewModel.importInvite(pasted) },
                 enabled = pasted.isNotBlank() && !busy,
                 modifier = Modifier.weight(1f)
-            ) { Text("Import invite") }
+            ) { Text("Connect") }
             TextButton(onClick = { pasted = "" }, enabled = pasted.isNotEmpty()) { Text("Clear") }
         }
     }

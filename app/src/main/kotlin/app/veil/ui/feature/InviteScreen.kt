@@ -119,8 +119,9 @@ fun InviteScreen(viewModel: ChatViewModel) {
             }
 
             Text(
-                "Send this to one person through a channel you already trust. The link carries your " +
-                    "Tor access and cryptographic keys, expires in 24 hours, and works only once.",
+                "Send this to one person through a channel you already trust. They connect on their " +
+                    "own when they open the link — there is nothing to approve here. The link carries " +
+                    "your Tor access and cryptographic keys, expires in 24 hours, and works once.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 

@@ -180,7 +180,7 @@ Use test identities and non-sensitive content. Record device model, Android vers
 1. Use two dedicated Android devices or two isolated test environments.
 2. Install the same signed build on both.
 3. Create different test identities and connect both to Tor.
-4. Exchange an invite link (share sheet or `veil://` deep link), confirm the sender on the import screen, and verify matching safety numbers.
+4. Exchange an invite link (share sheet or `veil://` deep link), confirm the sender on the import screen, and verify matching safety numbers. There is no approval step on either side: the inviter's app answers as soon as the request arrives, and the importer's app opens the new conversation by itself.
 5. Send direct text in both directions and confirm acknowledgments.
 6. Send an image, animated GIF, and short video in both directions.
 7. Add reactions and restart both apps to confirm persistence.

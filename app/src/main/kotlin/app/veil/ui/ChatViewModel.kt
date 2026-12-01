@@ -11,6 +11,8 @@ import app.veil.log.VeilLog
 import app.veil.protocol.InviteLink
 import app.veil.service.VeilService
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -230,11 +232,32 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importInvite(encoded: String) = action {
         val payload = normalizeInvite(encoded)
+        val preview = runCatching { invitePreview(payload) }.getOrNull()
         awaitTorConnection()
         engine.importInvite(payload)
         mutableIncomingInvite.value = null
-        mutableMessage.value = "Pairing request sent. Verify the safety number when accepted."
         returnTo(Screen.Contacts)
+        preview?.let(::awaitConnection)
+    }
+
+    /**
+     * Pairing completes without anyone accepting anything: the peer adds this device the moment the
+     * request reaches it and answers automatically, and [MessengerEngine] keeps retrying while they
+     * are offline. Open their conversation as soon as they appear instead of telling the user to
+     * wait for the other side.
+     */
+    private fun awaitConnection(preview: app.veil.data.InvitePreview) {
+        viewModelScope.launch {
+            val contact = withTimeoutOrNull(CONNECT_WAIT_MS) {
+                contacts.first { list -> list.any { it.userId == preview.userId } }
+            }?.firstOrNull { it.userId == preview.userId }
+            if (contact == null) {
+                mutableMessage.value = "Connecting to ${preview.displayName}. This finishes on its " +
+                    "own as soon as they are online."
+                return@launch
+            }
+            openConversation("direct:${contact.userId}")
+        }
     }
 
     fun verifyContact(contactId: String) = action {
@@ -327,5 +350,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 mutableBusy.value = false
             }
         }
+    }
+
+    private companion object {
+        /** How long an import waits for the peer to answer before it reports progress instead. */
+        const val CONNECT_WAIT_MS = 20_000L
     }
 }
