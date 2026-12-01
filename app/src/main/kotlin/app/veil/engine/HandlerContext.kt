@@ -32,6 +32,8 @@ interface HandlerContext {
     suspend fun send(userId: String, type: String, payload: JsonObject, messageId: String = UUID.randomUUID().toString()): Boolean
     suspend fun send(envelope: Envelope): Boolean
     fun acceptControl(envelope: Envelope): Boolean
+    /** Reports a user-visible failure, such as a peer refusing the pairing request. */
+    fun reportError(message: String)
     suspend fun <T> withOutgoingLock(block: suspend (OutgoingScope) -> T): T
     fun disconnect(userId: String)
 

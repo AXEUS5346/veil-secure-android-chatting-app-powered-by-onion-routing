@@ -132,9 +132,10 @@ Outgoing allocation and socket writes are serialized with a coroutine mutex. Inc
 4. The invite expires and is single-use. Pairing secrets are stored as hashes and compared in constant time.
 5. The invite travels as a shareable `veil://invite?d=<base64url of the deflated JSON>` link (see `protocol/InviteLink.kt`) or as its raw JSON text. Deflate buys about a quarter of the size (a 24-hour invite measures 4,478 characters as plain JSON and 3,298 packed); the remaining bulk is the Kyber ML-KEM encapsulation key, which is random and cannot be compressed, so the payload stays far beyond any QR symbol's capacity and a link — not a QR — is the primary transport. Links minted before compression (`?data=`) still decode. The receiving app accepts it through the `VIEW` (browsable `veil://invite`) and `SEND` (`text/plain`) intent filters on `MainActivity`.
 6. Nothing imported from another app is acted on automatically: an incoming invite opens a confirmation screen showing the sender's name, onion address, and expiry, and only an explicit tap proceeds to import. Link parsing failures return null rather than throwing, so malformed external input cannot crash the receiver. Full validation (`InviteManager.decode`) still runs at import and remains the only authority.
-7. The importer installs Tor authorization, initiates Signal, and sends a signed pairing request.
-8. The inviter atomically consumes the invite, installs stable contact authorization, revokes the invite-only credential, and deletes invite state.
-9. Both users compare safety numbers generated from both Signal identity keys and stable user IDs.
+7. The importer installs Tor authorization, initiates Signal, and sends a signed pairing request. It waits for the socket to come up before sending: writing straight after the dial dropped the request, so the request looked unsent while the connection appeared a moment later.
+8. The inviter atomically consumes the invite, installs stable contact authorization, revokes the invite-only credential, and deletes invite state. A repeated request from the same device is answered again instead of being refused, so a lost answer is recovered by the retry that follows every 15 seconds.
+9. A request the inviter cannot accept is answered with a signed `pairing_reject` frame carrying a reason code (`invite-expired`, `invite-used`, `unknown-invite`, `rejected`). The importer clears its pending state and shows the reason instead of waiting for an answer that will never arrive. A peer that never answers at all is reported after 75 seconds.
+10. Both users compare safety numbers generated from both Signal identity keys and stable user IDs.
 
 Only verified contacts may send chat, reactions, or media.
 

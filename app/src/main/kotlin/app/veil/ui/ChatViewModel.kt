@@ -63,6 +63,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val message: StateFlow<String?> = mutableMessage.asStateFlow()
     private val mutableInvite = MutableStateFlow<String?>(null)
     val invite: StateFlow<String?> = mutableInvite.asStateFlow()
+    private val mutableInviteExpiresAt = MutableStateFlow<Long?>(null)
+    val inviteExpiresAt: StateFlow<Long?> = mutableInviteExpiresAt.asStateFlow()
 
     private val mutableIncomingInvite = MutableStateFlow<String?>(null)
     /** An invite handed to the app from outside — a `veil://` link or shared text. */
@@ -135,7 +137,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun goBack() {
         // Leaving the invite screen discards the link: invites are single use, so the next visit
         // must mint a fresh one instead of handing out the link already shared.
-        if (mutableNavigation.value.current == Screen.Invite) mutableInvite.value = null
+        if (mutableNavigation.value.current == Screen.Invite) {
+            mutableInvite.value = null
+            mutableInviteExpiresAt.value = null
+        }
         mutableNavigation.update { current ->
             if (current.stack.size > 1) NavigationState(current.stack.dropLast(1), false) else current
         }
@@ -227,8 +232,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun createInvite() = action {
         awaitTorConnection()
-        mutableInvite.value = engine.createInvite()
+        mintInvite()
         navigate(Screen.Invite)
+    }
+
+    /**
+     * Mints a fresh link without leaving the invite screen. Invites are single use, so a link that
+     * was already shared (or has been sitting on screen) must not be handed out again.
+     */
+    fun refreshInvite() = action {
+        mutableInvite.value = null
+        mutableInviteExpiresAt.value = null
+        awaitTorConnection()
+        mintInvite()
+    }
+
+    private suspend fun mintInvite() {
+        val encoded = engine.createInvite()
+        mutableInvite.value = encoded
+        mutableInviteExpiresAt.value = container.invites.preview(encoded)?.expiresAt
     }
 
     /**

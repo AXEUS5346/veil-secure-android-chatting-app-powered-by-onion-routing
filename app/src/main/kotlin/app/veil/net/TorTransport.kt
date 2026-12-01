@@ -28,7 +28,11 @@ class TorTransport(
     private val socksPortProvider: () -> Int
 ) : StatefulPeerTransport() {
     private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val connections = ConcurrentHashMap<String, Connection>()
+    // One peer can be reachable in both directions at once: it may dial us at the same moment we
+    // dial it. Keeping a single entry per peer made the second connection close the first, which
+    // silently dropped pairing requests and their answers.
+    private val outbound = ConcurrentHashMap<String, Connection>()
+    private val inbound = ConcurrentHashMap<String, Connection>()
     private val limit = Semaphore(Limits.MAX_CONCURRENT_CONNECTIONS)
     private val running = AtomicBoolean(false)
     private var server: ServerSocket? = null
@@ -53,8 +57,10 @@ class TorTransport(
         if (!running.compareAndSet(true, false)) return
         server?.close()
         server = null
-        connections.values.forEach { it.close() }
-        connections.clear()
+        outbound.values.forEach { it.close() }
+        outbound.clear()
+        inbound.values.forEach { it.close() }
+        inbound.clear()
         mutableStates.value = emptyMap()
         scope.cancel()
     }
@@ -77,7 +83,7 @@ class TorTransport(
                 socket = Socks5Socket.connect(socksPortProvider(), card.onionAddress, Limits.ONION_PORT)
                 configure(socket)
                 val connection = Connection(card.userId, socket)
-                val existing = connections.putIfAbsent(card.userId, connection)
+                val existing = outbound.putIfAbsent(card.userId, connection)
                 if (existing != null) {
                     connection.close()
                     return@launch
@@ -90,7 +96,7 @@ class TorTransport(
                 readLoop(connection)
             } catch (error: Exception) {
                 socket?.closeQuietly()
-                connections.remove(card.userId)?.close()
+                outbound.remove(card.userId)?.close()
                 VeilLog.w(
                     VeilLog.TRANSPORT,
                     "connect to ${VeilLog.onion(card.onionAddress)} failed: ${error.safeMessage()}",
@@ -104,17 +110,23 @@ class TorTransport(
     }
 
     override fun disconnect(userId: String) {
-        connections.remove(userId)?.close()
+        outbound.remove(userId)?.close()
+        inbound.remove(userId)?.close()
         update(PeerTransport.PeerState(userId, false, false))
     }
 
-    override fun isConnected(userId: String): Boolean {
-        val connection = connections[userId] ?: return false
-        return !connection.closed.get()
-    }
+    override fun isConnected(userId: String): Boolean =
+        live(outbound[userId]) != null || live(inbound[userId]) != null
+
+    private fun live(connection: Connection?): Connection? =
+        connection?.takeIf { !it.closed.get() }
+
+    /** Whichever side of the peer has a usable socket; outgoing first so replies reuse a dial. */
+    private fun connectionFor(userId: String): Connection? =
+        live(outbound[userId]) ?: live(inbound[userId])
 
     override fun send(userId: String, kind: Int, ciphertext: ByteArray): Boolean {
-        val connection = connections[userId] ?: run {
+        val connection = connectionFor(userId) ?: run {
             VeilLog.w(VeilLog.TRANSPORT, "send without a connection; the peer is not connected")
             return false
         }
@@ -158,11 +170,8 @@ class TorTransport(
                     val userId = Encoding.base64Url(first.senderId)
                     check(Limits.validUserId(userId))
                     val connection = Connection(userId, socket, input)
-                    val existing = connections.putIfAbsent(userId, connection)
-                    if (existing != null) {
-                        connection.close()
-                        return@launch
-                    }
+                    // Replace only a dead inbound socket; a live one from the same peer is kept.
+                    inbound.put(userId, connection)?.takeIf { it.closed.get() }?.close()
                     socket.soTimeout = Limits.SOCKET_IDLE_TIMEOUT_MILLIS.toInt()
                     update(PeerTransport.PeerState(userId, true))
                     dispatch(userId, first)
@@ -187,7 +196,9 @@ class TorTransport(
         } catch (_: Exception) {
         } finally {
             connection.close()
-            if (connections.remove(connection.userId, connection)) {
+            outbound.remove(connection.userId, connection)
+            inbound.remove(connection.userId, connection)
+            if (!isConnected(connection.userId)) {
                 update(PeerTransport.PeerState(connection.userId, false, true))
             }
         }

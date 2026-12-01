@@ -43,7 +43,8 @@ fun InviteScreen(viewModel: ChatViewModel) {
     val busy by viewModel.busy.collectAsStateWithLifecycle()
     val status by viewModel.status.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    LaunchedEffect(Unit) { if (encoded == null) viewModel.createInvite() }
+    val expiresAt by viewModel.inviteExpiresAt.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { if (encoded == null) viewModel.refreshInvite() }
 
     val link = remember(encoded) { encoded?.let(InviteLink::toLink) }
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -80,7 +81,16 @@ fun InviteScreen(viewModel: ChatViewModel) {
                 }
             } else {
                 Text(
-                    "Ready · single use · expires in 24 hours",
+                    buildString {
+                        append("Ready · single use")
+                        append(" · ")
+                        append(
+                            expiresAt?.let {
+                                "expires " + java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+                                    .format(java.util.Date(it))
+                            } ?: "expires in 24 hours"
+                        )
+                    },
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.primary
                 )
@@ -134,6 +144,9 @@ fun InviteScreen(viewModel: ChatViewModel) {
                     )
                     TextButton(onClick = { expanded = !expanded }) {
                         Text(if (expanded) "Hide" else "Show full link")
+                    }
+                    TextButton(onClick = viewModel::refreshInvite, enabled = !busy) {
+                        Text("New link")
                     }
                 }
                 if (expanded) {

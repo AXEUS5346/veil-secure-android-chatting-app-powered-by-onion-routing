@@ -91,6 +91,7 @@ class MessengerEngine(
         override suspend fun send(envelope: Envelope): Boolean = sendEnvelopeUnlocked(envelope)
     }
     private val status = MutableStateFlow(EngineStatus())
+    private var pairingSilenceReported = false
     override val identity: IdentityRepository get() = identityRepo
     override val contacts: ContactRepository get() = contactRepo
     override val messages: MessageRepository get() = messageRepo
@@ -197,7 +198,7 @@ class MessengerEngine(
         status.value = status.value.copy(torProgress = progress, torSummary = summary)
     }
 
-    fun reportError(message: String) {
+    override fun reportError(message: String) {
         VeilLog.e(VeilLog.ENGINE, "error reported: $message")
         status.value = status.value.copy(lastError = message)
     }
@@ -216,7 +217,26 @@ class MessengerEngine(
         // No client-authorization file is written for our own onion service: the invitee installs
         // the key it needs, while a second entry for one address in our own ClientOnionAuthDir makes
         // tor refuse to start the next time Veil launches.
+        VeilLog.i(
+            VeilLog.ENGINE,
+            "invite ${invite.payload.inviteId.take(8)} created; expires ${invite.payload.expiresAt}"
+        )
         invites.encode(invite)
+    }
+
+    /**
+     * Connects and waits for the socket to come up. Sending straight after [PeerTransport.connect]
+     * raced the asynchronous dial, so a pairing request reported "not delivered" while the socket
+     * appeared moments later and the frame was never written.
+     */
+    private suspend fun connectAndWait(card: ContactCard, timeoutMs: Long = 20_000): Boolean {
+        transport.connect(card)
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (transport.isConnected(card.userId)) return true
+            delay(250)
+        }
+        return transport.isConnected(card.userId)
     }
 
     suspend fun importInvite(encoded: String) = withContext(Dispatchers.IO) {
@@ -254,6 +274,7 @@ class MessengerEngine(
         }
         require(contacts.get(remoteId) == null) { "This contact is already paired" }
         invites.savePending(encoded)
+        pairingSilenceReported = false
         var inboundKey: String? = null
         try {
             clientAuth.install(
@@ -270,7 +291,7 @@ class MessengerEngine(
             )
             sessions.initiate(invite.payload.card)
             VeilLog.i(VeilLog.ENGINE, "session prepared for invite; connecting to invitee onion")
-            transport.connect(invite.payload.card)
+            connectAndWait(invite.payload.card)
             val payload = PairingRequestPayload(
                 invite.payload.inviteId,
                 invite.payload.pairingSecret,
@@ -448,6 +469,7 @@ class MessengerEngine(
     }
 
     private suspend fun receive(senderId: String, frame: WireFrame.Decoded) {
+        var failing = "frame"
         try {
             require(Limits.validUserId(senderId) && Encoding.base64Url(frame.senderId) == senderId)
             val unknown = contacts.get(senderId) == null
@@ -457,6 +479,7 @@ class MessengerEngine(
             val plaintext = sessions.decrypt(senderId, frame)
             require(plaintext.size <= Limits.MAX_FRAME_BYTES)
             val envelope = CanonicalJson.json.decodeFromString(Envelope.serializer(), String(plaintext, Charsets.UTF_8))
+            failing = envelope.type
             require(envelope.senderId == senderId && envelope.isValid(System.currentTimeMillis()))
             verifyEnvelopeSignature(envelope)
             require(envelope.scope == scopeFor(envelope.type, envelope.payload, identity.requireIdentity().userId))
@@ -464,7 +487,10 @@ class MessengerEngine(
             handler.handle(envelope)
         } catch (error: CancellationException) {
             throw error
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            // A handler that fails used to disconnect without a trace, so a peer that refused a
+            // pairing looked identical to one that was offline.
+            VeilLog.e(VeilLog.ENGINE, "inbound $failing from ${VeilLog.onion(senderId)} failed", error)
             if (contacts.get(senderId) == null) {
                 store.deleteUnknownState(senderId)
                 preKeys.ensureSupply()
@@ -481,7 +507,7 @@ class MessengerEngine(
                 require(payload.card.userId == envelope.senderId)
                 Encoding.decodeBase64Url(payload.card.signingKey)
             }
-            Envelope.TYPE_PAIRING_ACCEPT -> {
+            Envelope.TYPE_PAIRING_ACCEPT, Envelope.TYPE_PAIRING_REJECT -> {
                 val pending = invites.pendingInvite() ?: error("No pending pairing")
                 require(pending.payload.card.userId == envelope.senderId)
                 Encoding.decodeBase64Url(pending.payload.card.signingKey)
@@ -542,7 +568,7 @@ class MessengerEngine(
             "group:${(payload.getValue("groupId") as JsonPrimitive).content}"
         Envelope.TYPE_GROUP_RELAY -> "relay:${(payload.getValue("groupId") as JsonPrimitive).content}"
         Envelope.TYPE_GROUP_RELAY_ACK -> "relay-ack:$targetUserId"
-        Envelope.TYPE_PAIRING_REQUEST, Envelope.TYPE_PAIRING_ACCEPT -> "pairing"
+        Envelope.TYPE_PAIRING_REQUEST, Envelope.TYPE_PAIRING_ACCEPT, Envelope.TYPE_PAIRING_REJECT -> "pairing"
         Envelope.TYPE_PING, Envelope.TYPE_PONG -> "control:$targetUserId"
         else -> error("Unsupported message scope")
     }
@@ -606,12 +632,14 @@ class MessengerEngine(
             local?.let { runCatching { clientAuth.revoke(it.inboundAuthKey) } }
             runCatching { store.deleteUnknownState(id) }
         }
+        pairingSilenceReported = false
         VeilLog.i(VeilLog.ENGINE, "pairing attempt cancelled")
     }
 
     private suspend fun resumePairing() {
         val pending = invites.pendingInvite() ?: return
         val local = invites.pairingLocal() ?: return
+        reportPairingSilence(pending)
         if (contacts.get(pending.payload.card.userId) != null) {
             invites.clearPending(); invites.clearPairingLocal(); return
         }
@@ -622,7 +650,7 @@ class MessengerEngine(
         }
         runCatching {
             if (!sessions.hasSession(pending.payload.card.userId)) sessions.initiate(pending.payload.card)
-            transport.connect(pending.payload.card)
+            connectAndWait(pending.payload.card)
             val payload = PairingRequestPayload(
                 pending.payload.inviteId, pending.payload.pairingSecret,
                 Encoding.base32(Encoding.decodeBase32(local.torAuthPrivate)), local.card
@@ -632,6 +660,24 @@ class MessengerEngine(
         }.onFailure {
             VeilLog.w(VeilLog.ENGINE, "pairing retry could not reach the peer yet", it)
         }
+    }
+
+    /**
+     * A peer on an older build (or one that cannot answer) never said anything, so the screen sat on
+     * "waiting" with no explanation. Say so once, while the retries continue.
+     */
+    private fun reportPairingSilence(pending: SignedInvite) {
+        if (pairingSilenceReported) return
+        val started = invites.pairingStartedAt() ?: return
+        val waited = System.currentTimeMillis() - started
+        if (waited < PAIRING_NO_ANSWER_MS) return
+        pairingSilenceReported = true
+        val name = pending.payload.card.displayName
+        VeilLog.w(VeilLog.ENGINE, "no pairing answer from the peer after ${waited / 1000}s")
+        reportError(
+            "No answer from $name after ${waited / 1000} seconds. Their Veil may be an older " +
+                "version, or the link is no longer usable — ask for a new link."
+        )
     }
 
     private suspend fun maintainConnections() {
@@ -655,5 +701,8 @@ class MessengerEngine(
     private companion object {
         /** How long a pairing attempt stays open before it is abandoned. */
         const val PAIRING_STALE_MS = 3 * 60_000L
+
+        /** How long to retry before telling the user that the other device is not answering. */
+        const val PAIRING_NO_ANSWER_MS = 75_000L
     }
 }

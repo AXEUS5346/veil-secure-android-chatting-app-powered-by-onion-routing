@@ -237,14 +237,26 @@ class InviteManager(
             check(expiresAt > System.currentTimeMillis()) { "Invite expired" }
             check(Encoding.constantTimeEquals(hash, Encoding.sha256(secret))) { "Invalid pairing secret" }
             if (used == 1) {
-                check(existingUser == pairedUserId) { "Invite already used" }
-                error("Invite already used")
+                // Re-importing a link whose pairing never completed used to fail here, so the same
+                // link could never be retried. The same peer consuming it again is safe: the access
+                // key has not changed, and the pairing handshake is repeated.
+                check(existingUser == pairedUserId) { "That invite was already used for another contact." }
+                torAuthPrivate
+            } else {
+                val values = ContentValues().apply { put("used", 1); put("paired_user_id", pairedUserId) }
+                db.update("pending_invites", values, "invite_id=?", arrayOf(inviteId))
+                db.delete("key_reservations", "id=?", arrayOf(reservationId))
+                torAuthPrivate
             }
-            val values = ContentValues().apply { put("used", 1); put("paired_user_id", pairedUserId) }
-            db.update("pending_invites", values, "invite_id=?", arrayOf(inviteId))
-            db.delete("key_reservations", "id=?", arrayOf(reservationId))
-            torAuthPrivate
         }
+    }
+
+    /** The user id an invite was consumed for, or null when it is unused or unknown. */
+    fun consumedBy(inviteId: String): String? = database.read { db ->
+        db.rawQuery(
+            "SELECT paired_user_id FROM pending_invites WHERE invite_id=? AND used=1",
+            arrayOf(inviteId)
+        ).use { if (it.moveToFirst()) it.getString(0) else null }
     }
 
     fun releaseInvite(inviteId: String) {
@@ -305,7 +317,11 @@ class InviteManager(
         val payload = invite.payload
         require(payload.version == Limits.PROTOCOL_VERSION && payload.type == SignedInvitePayloadType)
         UUID.fromString(payload.inviteId)
-        require(payload.expiresAt > System.currentTimeMillis())
+        if (payload.expiresAt <= System.currentTimeMillis()) {
+            throw IllegalArgumentException(
+                "This invite expired. Ask ${payload.card.displayName} to send a new link."
+            )
+        }
         require(payload.expiresAt - payload.createdAt in 60_000..7 * 24 * 60 * 60 * 1000L)
         require(payload.createdAt <= System.currentTimeMillis() + Limits.MAX_CLOCK_SKEW_MILLIS)
         ContactRepository.validateCard(payload.card)

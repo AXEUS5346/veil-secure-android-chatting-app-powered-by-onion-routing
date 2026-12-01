@@ -196,8 +196,8 @@ Current values:
 
 ```text
 applicationId = app.veil
-versionCode = 5
-versionName = 0.2.3
+versionCode = 7
+versionName = 0.2.5
 ```
 
 `versionCode` increases by one for every build that leaves the machine — install, share or release —

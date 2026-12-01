@@ -64,6 +64,7 @@ data class Envelope(
     companion object {
         const val TYPE_PAIRING_REQUEST = "pairing_request"
         const val TYPE_PAIRING_ACCEPT = "pairing_accept"
+        const val TYPE_PAIRING_REJECT = "pairing_reject"
         const val TYPE_CHAT = "chat"
         const val TYPE_ACK = "ack"
         const val TYPE_PING = "ping"
@@ -101,6 +102,13 @@ data class PairingRequestPayload(
 
 @Serializable
 data class PairingAcceptPayload(val card: ContactCard)
+
+/**
+ * Sent when the answering device cannot accept a pairing request. Without it the caller had no way
+ * to learn why nothing happened and retried until the attempt timed out.
+ */
+@Serializable
+data class PairingRejectPayload(val code: String)
 
 @Serializable
 data class ChatPayload(val conversationId: String, val body: String)
