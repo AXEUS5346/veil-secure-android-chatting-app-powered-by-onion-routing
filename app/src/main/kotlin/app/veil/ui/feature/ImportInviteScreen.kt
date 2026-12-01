@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -44,7 +46,7 @@ fun ImportInviteScreen(viewModel: ChatViewModel) {
             viewModel.goBack()
         })
         Column(
-            Modifier.weight(1f).fillMaxWidth().padding(20.dp),
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             if (encoded == null) {
@@ -115,6 +117,14 @@ fun ImportInviteScreen(viewModel: ChatViewModel) {
                 )
             }
 
+        }
+
+        // Pinned below the scroll area: the explanation above can be long, and the one action that
+        // matters must never end up off the screen.
+        Column(
+            Modifier.fillMaxWidth().padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             Button(
                 onClick = { encoded?.let(viewModel::importInvite) },
                 enabled = torReady && !busy && preview != null && !preview.expired,

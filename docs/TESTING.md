@@ -120,6 +120,9 @@ Use test identities and non-sensitive content. Record device model, Android vers
 
 - [ ] Invite link and raw invite text are generated only while Tor is connected.
 - [ ] The share sheet and clipboard copy carry the same `veil://invite` link shown on screen.
+- [ ] Add a contact → **Paste invite from clipboard** with a full link: the sender name appears and
+      **Import invite** stays visible at the bottom of the screen while the field holds the whole
+      link (it is capped at three lines).
 - [ ] Opening a `veil://invite` link or receiving shared text shows the confirmation screen with the sender name; nothing is imported until Import is tapped.
 - [ ] Malformed, truncated, foreign-scheme, and oversized link inputs are rejected without crashing.
 - [ ] Expired, altered, replayed, and already-used invites are rejected.

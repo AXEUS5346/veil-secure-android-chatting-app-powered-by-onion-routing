@@ -41,6 +41,9 @@ object InviteLink {
 
     private val prefix = "$SCHEME://$HOST"
 
+    /** Matches a link embedded in a longer message, so forwarded text can still be imported. */
+    private val embedded = Regex("$SCHEME://$HOST[?][A-Za-z0-9_=&.-]+", RegexOption.IGNORE_CASE)
+
     fun toLink(encodedInvite: String): String {
         require(encodedInvite.isNotBlank()) { "Invite is empty" }
         val packed = Encoding.base64Url(deflate(encodedInvite.toByteArray(Charsets.UTF_8)))
@@ -84,6 +87,16 @@ object InviteLink {
         return runCatching {
             String(Encoding.decodeBase64Url(candidate), Charsets.UTF_8)
         }.getOrNull()
+    }
+
+    /**
+     * Extracts the invite from [text], which may be the link itself, a link inside a forwarded
+     * message, or the raw signed payload. Returns null when no invite can be read.
+     */
+    fun extract(text: String): String? {
+        fromLink(text)?.let { return it }
+        val match = embedded.find(text) ?: return null
+        return fromLink(match.value)
     }
 
     private fun deflate(bytes: ByteArray): ByteArray {

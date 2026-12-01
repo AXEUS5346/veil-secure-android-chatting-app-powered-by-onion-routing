@@ -145,4 +145,15 @@ class InviteLinkTest {
         } catch (_: IllegalArgumentException) {
         }
     }
+
+    @Test
+    fun `a link inside forwarded text is extracted`() {
+        val invite = """{"inviteId":"abc","card":{"displayName":"Ada"}}"""
+        val link = InviteLink.toLink(invite)
+        assertEquals(invite, InviteLink.extract("hey, connect with me: $link"))
+        assertEquals(invite, InviteLink.extract(link + "\nthanks!"))
+        assertEquals(invite, InviteLink.extract(link))
+        assertNull(InviteLink.extract("no invite here"))
+        assertNull(InviteLink.extract("veil://invite?d=%%%"))
+    }
 }

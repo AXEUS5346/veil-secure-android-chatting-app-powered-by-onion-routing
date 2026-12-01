@@ -43,12 +43,8 @@ class MainActivity : ComponentActivity() {
             else -> null
         }?.trim()?.takeIf { it.isNotEmpty() } ?: return
 
-        val encoded = if (candidate.startsWith(InviteLink.SCHEME + ":")) {
-            InviteLink.fromLink(candidate)
-        } else {
-            // A pasted or forwarded invite may arrive as the raw token rather than a full link.
-            InviteLink.fromLink(candidate) ?: candidate.takeIf { it.length <= 32 * 1024 }
-        }
+        // A shared invite may be the link itself, a link inside a longer message, or the raw token.
+        val encoded = InviteLink.extract(candidate) ?: candidate.takeIf { it.length <= 32 * 1024 }
         encoded?.let(viewModel::receiveInvite)
     }
 

@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import app.veil.VeilApplication
 import app.veil.data.Appearance
 import app.veil.log.VeilLog
+import app.veil.protocol.InviteLink
 import app.veil.service.VeilService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -68,7 +69,23 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val incomingInvite: StateFlow<String?> = mutableIncomingInvite.asStateFlow()
 
     fun receiveInvite(encoded: String) {
-        mutableIncomingInvite.value = encoded
+        // Stored as it arrived: an external intent must never be able to crash the app or import
+        // anything on its own, so parsing waits for the explicit Import tap.
+        mutableIncomingInvite.value = encoded.trim().take(32 * 1024)
+    }
+
+    /**
+     * Accepts what a user actually pastes: the link, a link inside a forwarded message, or the raw
+     * signed payload. Returns the payload text unchanged when nothing can be extracted, so the
+     * import reports the real parse failure instead of a parse of the wrong thing.
+     */
+    private fun normalizeInvite(value: String): String {
+        val text = value.trim()
+        InviteLink.extract(text)?.let { return it }
+        require(!text.lowercase(java.util.Locale.ROOT).startsWith("${InviteLink.SCHEME}://")) {
+            "That link is not a readable Veil invite. It may be truncated."
+        }
+        return text.take(32 * 1024)
     }
 
     fun consumeIncomingInvite() {
@@ -212,8 +229,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun importInvite(encoded: String) = action {
+        val payload = normalizeInvite(encoded)
         awaitTorConnection()
-        engine.importInvite(encoded)
+        engine.importInvite(payload)
         mutableIncomingInvite.value = null
         mutableMessage.value = "Pairing request sent. Verify the safety number when accepted."
         returnTo(Screen.Contacts)
@@ -279,7 +297,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun group(groupId: String) = container.groups.get(groupId)
 
     /** Unvalidated sender details for the confirmation prompt; null when unreadable. */
-    fun invitePreview(encoded: String) = container.invites.preview(encoded)
+    fun invitePreview(encoded: String) =
+        runCatching { container.invites.preview(normalizeInvite(encoded)) }.getOrNull()
     fun attachment(messageId: String) = container.media.attachmentForMessage(messageId)
     fun decryptImage(attachmentId: String): ByteArray? = container.media.decryptImage(attachmentId)
     fun openMedia(attachmentId: String) = container.media.open(attachmentId)
