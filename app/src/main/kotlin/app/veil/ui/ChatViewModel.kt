@@ -1,0 +1,277 @@
+package app.veil.ui
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import app.veil.VeilApplication
+import app.veil.data.Appearance
+import app.veil.service.VeilService
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+sealed interface Screen {
+    data object Home : Screen
+    data object Contacts : Screen
+    data object Invite : Screen
+    data object AddContact : Screen
+    data object NewGroup : Screen
+    data class Chat(val conversationId: String) : Screen
+    data class VerifyContact(val contactId: String) : Screen
+    data object ImportInvite : Screen
+    data class Settings(val section: SettingsSection = SettingsSection.Root) : Screen
+}
+
+enum class SettingsSection { Root, Profile, Connection, Notifications, Appearance, Privacy, About }
+
+data class NavigationState(val stack: List<Screen>, val forward: Boolean) {
+    val current: Screen get() = stack.last()
+}
+
+class ChatViewModel(application: Application) : AndroidViewModel(application) {
+    private val container = (application as VeilApplication).container
+    private val engine = container.engine
+    private val settings = container.settings
+
+    val identity = container.identity.current
+    val contacts = container.contacts.contacts
+    val conversations = container.messages.conversations
+    val groups = container.groups.groups
+    val attachments = container.media.attachments
+    val reactions = container.media.reactions
+    val status = engine.state
+
+    val appearanceFlow = settings.appearanceFlow
+    val notificationPreviewFlow = settings.notificationPreviewFlow
+    val bootRestartFlow = settings.bootRestartFlow
+    val torAutoConnectFlow = settings.torAutoConnectFlow
+
+    // Destination and direction update together so rapid navigation cannot desynchronize the slide.
+    private val mutableNavigation = MutableStateFlow(NavigationState(listOf(Screen.Home), true))
+    val navigation: StateFlow<NavigationState> = mutableNavigation.asStateFlow()
+
+    private val mutableBusy = MutableStateFlow(false)
+    val busy: StateFlow<Boolean> = mutableBusy.asStateFlow()
+    private val mutableMessage = MutableStateFlow<String?>(null)
+    val message: StateFlow<String?> = mutableMessage.asStateFlow()
+    private val mutableInvite = MutableStateFlow<String?>(null)
+    val invite: StateFlow<String?> = mutableInvite.asStateFlow()
+
+    private val mutableIncomingInvite = MutableStateFlow<String?>(null)
+    /** An invite handed to the app from outside — a `veil://` link or shared text. */
+    val incomingInvite: StateFlow<String?> = mutableIncomingInvite.asStateFlow()
+
+    fun receiveInvite(encoded: String) {
+        mutableIncomingInvite.value = encoded
+    }
+
+    fun consumeIncomingInvite() {
+        mutableIncomingInvite.value = null
+    }
+
+    init {
+        viewModelScope.launch {
+            identity.collect { if (it == null) mutableNavigation.value = NavigationState(listOf(Screen.Home), false) }
+        }
+    }
+
+    fun navigate(screen: Screen) {
+        if (screen is Screen.Chat) ensureDirectConversation(screen.conversationId)
+        mutableNavigation.update { current ->
+            if (current.current == screen) current else NavigationState(current.stack + screen, true)
+        }
+    }
+
+    fun goBack() {
+        mutableNavigation.update { current ->
+            if (current.stack.size > 1) NavigationState(current.stack.dropLast(1), false) else current
+        }
+    }
+
+    /** Collapse the stack to Home plus [screen]; used once an action has completed. */
+    private fun returnTo(screen: Screen) {
+        mutableNavigation.value = NavigationState(listOf(Screen.Home, screen).distinct(), false)
+    }
+
+    fun openConversation(conversationId: String) {
+        ensureDirectConversation(conversationId)
+        mutableNavigation.value = NavigationState(listOf(Screen.Home, Screen.Chat(conversationId)), true)
+    }
+
+    /** Marks which transcript is on screen so its notifications can be suppressed and dismissed. */
+    fun setActiveConversation(conversationId: String) {
+        container.activeConversation.enter(conversationId)
+        container.notifications.cancelConversation(conversationId)
+    }
+
+    fun clearActiveConversation(conversationId: String) {
+        container.activeConversation.leave(conversationId)
+    }
+
+    private fun ensureDirectConversation(conversationId: String) {
+        if (!conversationId.startsWith("direct:")) return
+        val contactId = conversationId.removePrefix("direct:")
+        container.contacts.get(contactId)?.let { container.messages.ensureDirectConversation(it) }
+    }
+
+    fun consumeMessage() {
+        mutableMessage.value = null
+    }
+
+    /** Non-fatal confirmation for UI actions that do not run through [action]. */
+    fun reportCopied() {
+        mutableMessage.value = "Invite link copied. It grants Tor access — share it carefully."
+    }
+
+    fun setAppearance(value: Appearance) {
+        settings.appearance = value
+    }
+
+    fun setNotificationPreview(value: Boolean) {
+        settings.notificationPreview = value
+    }
+
+    fun setBootRestart(value: Boolean) {
+        settings.bootRestart = value
+    }
+
+    fun setTorAutoConnect(value: Boolean) {
+        settings.torAutoConnect = value
+    }
+
+    private val autoConnectAttempted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * Opens the Tor connection when Veil is launched, so the user does not have to press Connect.
+     * Runs at most once per launch: a deliberate disconnect later in the session is respected.
+     */
+    fun autoConnectOnLaunch() {
+        if (!settings.torAutoConnect) return
+        if (identity.value == null) return
+        if (status.value.tor != "off") return
+        if (!autoConnectAttempted.compareAndSet(false, true)) return
+        startTor()
+    }
+
+    val notificationPromptAsked: Boolean get() = settings.notificationPromptAsked
+
+    fun markNotificationPromptAsked() {
+        settings.notificationPromptAsked = true
+    }
+
+    fun createIdentity(name: String) = action {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { container.createIdentity(name) }
+        mutableMessage.value = "Identity created. Connect to Tor to make it reachable."
+    }
+
+    fun startTor() {
+        VeilService.start(getApplication())
+    }
+
+    fun stopTor() {
+        VeilService.stop(getApplication())
+    }
+
+    fun createInvite() = action {
+        mutableInvite.value = engine.createInvite()
+        navigate(Screen.Invite)
+    }
+
+    fun importInvite(encoded: String) = action {
+        engine.importInvite(encoded)
+        mutableIncomingInvite.value = null
+        mutableMessage.value = "Pairing request sent. Verify the safety number when accepted."
+        returnTo(Screen.Contacts)
+    }
+
+    fun verifyContact(contactId: String) = action {
+        engine.verifyContact(contactId)
+        mutableMessage.value = "Contact verified."
+        returnTo(Screen.Contacts)
+    }
+
+    fun sendText(conversationId: String, body: String) = action {
+        val sent = if (conversationId.startsWith("direct:")) {
+            engine.sendText(conversationId.removePrefix("direct:"), body)
+        } else {
+            engine.sendGroupText(conversationId, body)
+        }
+        if (!sent) mutableMessage.value = "Message was not delivered. Online-only mode does not queue it."
+    }
+
+    fun sendMedia(conversationId: String, uri: Uri, caption: String) = action {
+        val sent = if (conversationId.startsWith("direct:")) {
+            engine.sendMedia(conversationId.removePrefix("direct:"), uri, caption)
+        } else {
+            engine.sendGroupMedia(conversationId, uri, caption)
+        }
+        if (!sent) mutableMessage.value = "Attachment was not delivered."
+    }
+
+    fun react(conversationId: String, messageId: String, emoji: String) = viewModelScope.launch {
+        runCatching {
+            if (conversationId.startsWith("direct:")) {
+                engine.sendReaction(conversationId.removePrefix("direct:"), messageId, emoji)
+            } else {
+                engine.sendGroupReaction(conversationId, messageId, emoji)
+            }
+        }.onFailure { mutableMessage.value = "Reaction was not sent." }
+    }
+
+    fun createGroup(name: String, contactIds: List<String>) = action {
+        engine.createGroup(name, contactIds)
+        mutableMessage.value = "Group created. Waiting for members to finish secure setup."
+        returnTo(Screen.Home)
+    }
+
+    fun leaveGroup(groupId: String) = action {
+        val sent = engine.leaveGroup(groupId)
+        mutableMessage.value = if (sent) {
+            "Group left."
+        } else {
+            "Group left locally, but the owner could not be notified."
+        }
+        returnTo(Screen.Home)
+    }
+
+    fun deleteContact(contactId: String) = action {
+        engine.deleteContact(contactId)
+        mutableMessage.value = "Contact and Tor access removed."
+    }
+
+    fun messages(conversationId: String) = container.messages.messages(conversationId)
+    fun contact(contactId: String) = container.contacts.get(contactId)
+    fun group(groupId: String) = container.groups.get(groupId)
+
+    /** Unvalidated sender details for the confirmation prompt; null when unreadable. */
+    fun invitePreview(encoded: String) = container.invites.preview(encoded)
+    fun attachment(messageId: String) = container.media.attachmentForMessage(messageId)
+    fun decryptImage(attachmentId: String): ByteArray? = container.media.decryptImage(attachmentId)
+    fun openMedia(attachmentId: String) = container.media.open(attachmentId)
+    fun safetyNumber(contactId: String): String {
+        val local = container.identity.requireIdentity()
+        val remote = container.contacts.require(contactId)
+        return app.veil.crypto.SafetyNumber.forContact(local, remote)
+    }
+
+    private fun action(block: suspend () -> Unit) {
+        if (mutableBusy.value) {
+            android.util.Log.w("VeilAction", "action dropped: busy flag still set")
+            return
+        }
+        viewModelScope.launch {
+            mutableBusy.value = true
+            try {
+                block()
+            } catch (error: Exception) {
+                android.util.Log.e("VeilAction", "action failed", error)
+                mutableMessage.value = error.message ?: "Action failed"
+            } finally {
+                mutableBusy.value = false
+            }
+        }
+    }
+}

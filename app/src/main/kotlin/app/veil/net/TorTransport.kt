@@ -1,0 +1,197 @@
+package app.veil.net
+
+import app.veil.protocol.ContactCard
+import app.veil.protocol.Encoding
+import app.veil.protocol.Limits
+import app.veil.protocol.WireFrame
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.EOFException
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicBoolean
+
+class TorTransport(
+    private val localPort: Int,
+    private val socksPortProvider: () -> Int
+) : StatefulPeerTransport() {
+    private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val connections = ConcurrentHashMap<String, Connection>()
+    private val limit = Semaphore(Limits.MAX_CONCURRENT_CONNECTIONS)
+    private val running = AtomicBoolean(false)
+    private var server: ServerSocket? = null
+
+    override var listener: (suspend (String, WireFrame.Decoded) -> Unit)? = null
+
+    override fun start() {
+        check(running.compareAndSet(false, true)) { "Transport already running" }
+        if (!scope.isActive) scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val socket = ServerSocket()
+        socket.reuseAddress = true
+        socket.bind(InetAddress.getLoopbackAddress().let { java.net.InetSocketAddress(it, localPort) })
+        server = socket
+        scope.launch { acceptLoop(socket) }
+    }
+
+    override fun stop() {
+        if (!running.compareAndSet(true, false)) return
+        server?.close()
+        server = null
+        connections.values.forEach { it.close() }
+        connections.clear()
+        mutableStates.value = emptyMap()
+        scope.cancel()
+    }
+
+    override fun connect(card: ContactCard) {
+        check(Limits.validOnionAddress(card.onionAddress))
+        if (isConnected(card.userId) || !running.get()) return
+        scope.launch {
+            if (!limit.tryAcquire()) {
+                update(PeerTransport.PeerState(card.userId, false, true, "Connection limit reached"))
+                return@launch
+            }
+            var socket: Socket? = null
+            try {
+                update(PeerTransport.PeerState(card.userId, false, true))
+                socket = Socks5Socket.connect(socksPortProvider(), card.onionAddress, Limits.ONION_PORT)
+                configure(socket)
+                val connection = Connection(card.userId, socket)
+                val existing = connections.putIfAbsent(card.userId, connection)
+                if (existing != null) {
+                    connection.close()
+                    return@launch
+                }
+                update(PeerTransport.PeerState(card.userId, true))
+                readLoop(connection)
+            } catch (error: Exception) {
+                socket?.closeQuietly()
+                connections.remove(card.userId)?.close()
+                update(PeerTransport.PeerState(card.userId, false, true, error.safeMessage()))
+            } finally {
+                limit.release()
+            }
+        }
+    }
+
+    override fun disconnect(userId: String) {
+        connections.remove(userId)?.close()
+        update(PeerTransport.PeerState(userId, false, false))
+    }
+
+    override fun isConnected(userId: String): Boolean = connections[userId]?.closed?.get() != true
+
+    override fun send(userId: String, kind: Int, ciphertext: ByteArray): Boolean {
+        val connection = connections[userId] ?: return false
+        if (connection.closed.get()) return false
+        return try {
+            val frame = WireFrame.encode(kind, Encoding.decodeBase64Url(userId), ciphertext)
+            synchronized(connection.output) {
+                connection.output.write(frame)
+                connection.output.flush()
+            }
+            true
+        } catch (_: IOException) {
+            connection.close()
+            false
+        }
+    }
+
+    private suspend fun acceptLoop(serverSocket: ServerSocket) {
+        while (running.get()) {
+            val socket = try {
+                serverSocket.accept()
+            } catch (_: SocketException) {
+                break
+            } catch (_: IOException) {
+                continue
+            }
+            if (!limit.tryAcquire()) {
+                socket.closeQuietly()
+                continue
+            }
+            scope.launch {
+                try {
+                    configure(socket)
+                    socket.soTimeout = Limits.HANDSHAKE_TIMEOUT_MILLIS
+                    val input = DataInputStream(socket.getInputStream())
+                    val first = WireFrame.decode(input)
+                    val userId = Encoding.base64Url(first.senderId)
+                    check(Limits.validUserId(userId))
+                    val connection = Connection(userId, socket, input)
+                    val existing = connections.putIfAbsent(userId, connection)
+                    if (existing != null) {
+                        connection.close()
+                        return@launch
+                    }
+                    socket.soTimeout = Limits.SOCKET_IDLE_TIMEOUT_MILLIS.toInt()
+                    update(PeerTransport.PeerState(userId, true))
+                    dispatch(userId, first)
+                    readLoop(connection)
+                } catch (error: Exception) {
+                    socket.closeQuietly()
+                } finally {
+                    limit.release()
+                }
+            }
+        }
+    }
+
+    private suspend fun readLoop(connection: Connection) {
+        try {
+            while (running.get() && !connection.closed.get()) {
+                val frame = WireFrame.decode(connection.input)
+                dispatch(connection.userId, frame)
+            }
+        } catch (_: EOFException) {
+        } catch (_: IOException) {
+        } catch (_: Exception) {
+        } finally {
+            connection.close()
+            if (connections.remove(connection.userId, connection)) {
+                update(PeerTransport.PeerState(connection.userId, false, true))
+            }
+        }
+    }
+
+    private suspend fun dispatch(userId: String, frame: WireFrame.Decoded) {
+        check(Encoding.base64Url(frame.senderId) == userId)
+        listener?.invoke(userId, frame)
+    }
+
+    private fun configure(socket: Socket) {
+        socket.tcpNoDelay = true
+        socket.keepAlive = true
+        socket.soTimeout = Limits.SOCKET_IDLE_TIMEOUT_MILLIS.toInt()
+    }
+
+    private fun Throwable.safeMessage(): String = when (this) {
+        is IOException -> "Tor connection failed"
+        is IllegalArgumentException -> "Invalid connection parameters"
+        else -> "Connection failed"
+    }
+
+    private class Connection(
+        val userId: String,
+        private val socket: Socket,
+        input: DataInputStream? = null
+    ) {
+        val input = input ?: DataInputStream(socket.getInputStream())
+        val output = DataOutputStream(socket.getOutputStream())
+        val closed = AtomicBoolean(false)
+        fun close() {
+            if (closed.compareAndSet(false, true)) socket.closeQuietly()
+        }
+    }
+}

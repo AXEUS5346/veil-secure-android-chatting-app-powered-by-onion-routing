@@ -1,0 +1,6 @@
+-keep class org.torproject.jni.** { *; }
+-keep class org.signal.libsignal.** { *; }
+-keep class com.goterl.lazysodium.interfaces.** { *; }
+-keep class com.goterl.lazysodium.exceptions.** { *; }
+-dontwarn java.awt.**
+-dontwarn javax.swing.**
